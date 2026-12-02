@@ -27,12 +27,12 @@ class PreferencesManager
         private val dataStore = context.dataStore
 
         /**
-         * This use default weather service provider with the highest API limit and good accuracy.
-         * Made this default to reduce load on other services that does require API key with daily and monthly limit.
+         * Default to Open-Meteo so the app works out-of-the-box without requiring any API key.
+         * Users can still switch to WeatherAPI, OpenWeatherMap, or Tomorrow.io in Settings.
          *
          * See https://github.com/hossain-khan/android-weather-alert/tree/main/service#readme
          */
-        private val defaultWeatherForecastService = WeatherForecastService.WEATHER_API
+        private val defaultWeatherForecastService = WeatherForecastService.OPEN_METEO
 
         fun userApiKey(service: WeatherForecastService): Flow<String?> =
             dataStore.data
