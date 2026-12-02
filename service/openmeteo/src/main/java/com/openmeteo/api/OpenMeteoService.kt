@@ -68,53 +68,58 @@ class OpenMeteoServiceImpl constructor() : OpenMeteoService {
             var hourlyData: List<dev.hossain.weatheralert.datamodel.HourlyPrecipitation> = emptyList()
             Forecast.Daily.run {
                 forecast.daily.getValue(snowfallSum).run {
-                    nextDaySnow = values.values.firstOrNull() ?: 0.0
+                    nextDaySnow = values.values.drop(1).firstOrNull() ?: values.values.firstOrNull() ?: 0.0
                 }
                 forecast.daily.getValue(rainSum).run {
-                    nextDayRain = values.values.firstOrNull() ?: 0.0
+                    nextDayRain = values.values.drop(1).firstOrNull() ?: values.values.firstOrNull() ?: 0.0
                 }
             }
             Forecast.Hourly.run {
-                forecast.hourly.getValue(snowfall).run {
-                    values
-                        .filterKeys { it.time > currentTimestamp }
+                val hourlySnowValues =
+                    forecast.hourly
+                        .getValue(snowfall)
                         .values
-                        .mapNotNull { it }
-                        .take(CUMULATIVE_DATA_HOURS_24)
-                        .forEach { v ->
-                            dailyCumulativeSnow += v
-                        }
+                        .filterKeys { it.time > currentTimestamp }
+                val hourlyRainValues =
+                    forecast.hourly
+                        .getValue(rain)
+                        .values
+                        .filterKeys { it.time > currentTimestamp }
 
-                    hourlyData =
-                        values
-                            .filterKeys { it.time > currentTimestamp }
-                            .map {
-                                dev.hossain.weatheralert.datamodel.HourlyPrecipitation(
-                                    // ISO-8601 date-time string.
-                                    isoDateTime =
-                                        Instant
-                                            .ofEpochMilli(it.key.time)
-                                            .atZone(ZoneId.systemDefault())
-                                            .toOffsetDateTime()
-                                            .toString(),
-                                    // Value is in cm, convert to mm
-                                    snow = (it.value ?: 0.0) * 10,
-                                    rain = 0.0, // TODO - for rain loop again
-                                )
-                            }
-                }
+                hourlySnowValues.values
+                    .mapNotNull { it }
+                    .take(CUMULATIVE_DATA_HOURS_24)
+                    .forEach { v ->
+                        dailyCumulativeSnow += v
+                    }
+
+                hourlyRainValues.values
+                    .mapNotNull { it }
+                    .take(CUMULATIVE_DATA_HOURS_24)
+                    .forEach { v ->
+                        dailyCumulativeRain += v
+                    }
+
+                hourlyData =
+                    hourlySnowValues.map { entry ->
+                        val rainMm = hourlyRainValues[entry.key] ?: 0.0
+                        dev.hossain.weatheralert.datamodel.HourlyPrecipitation(
+                            // ISO-8601 date-time string.
+                            isoDateTime =
+                                Instant
+                                    .ofEpochMilli(entry.key.time)
+                                    .atZone(ZoneId.systemDefault())
+                                    .toOffsetDateTime()
+                                    .toString(),
+                            // Snowfall from Open-Meteo is in cm, convert to mm
+                            snow = (entry.value ?: 0.0) * 10,
+                            // Rain from Open-Meteo is already in mm (precipitationUnit = Millimeters)
+                            rain = rainMm,
+                        )
+                    }
+
                 forecast.hourly.getValue(snowDepth).run {
                     // This data is not used in the app.
-                }
-                forecast.hourly.getValue(rain).run {
-                    values
-                        .filterKeys { it.time > currentTimestamp }
-                        .values
-                        .mapNotNull { it }
-                        .take(CUMULATIVE_DATA_HOURS_24)
-                        .forEach { v ->
-                            dailyCumulativeRain += v
-                        }
                 }
             }
             OpenMeteoForecastResponse(
@@ -124,16 +129,16 @@ class OpenMeteoServiceImpl constructor() : OpenMeteoService {
                         longitude = longitude.toDouble(),
                         snow =
                             Snow(
-                                // Value is in cm, convert to mm
+                                // Snowfall from Open-Meteo is in cm, convert to mm
                                 dailyCumulativeSnow = dailyCumulativeSnow * 10,
                                 nextDaySnow = nextDaySnow * 10,
                                 weeklyCumulativeSnow = 0.0,
                             ),
                         rain =
                             Rain(
-                                // Value is in cm, convert to mm
-                                dailyCumulativeRain = dailyCumulativeRain * 10,
-                                nextDayRain = nextDayRain * 10,
+                                // Rain from Open-Meteo is already in mm
+                                dailyCumulativeRain = dailyCumulativeRain,
+                                nextDayRain = nextDayRain,
                                 weeklyCumulativeRain = 0.0,
                             ),
                         hourlyPrecipitation = hourlyData,
