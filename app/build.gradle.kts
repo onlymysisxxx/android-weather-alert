@@ -290,8 +290,14 @@ ksp {
 }
 
 
-// Helper function to get the current Git commit hash
-// Uses a Provider to be compatible with configuration cache
-fun getGitCommitHash(): Provider<String> = providers.exec {
-    commandLine("git", "rev-parse", "--short", "HEAD")
-}.standardOutput.asText.map { it.trim() }
+// Helper function to get the current Git commit hash (falls back to "local" when git is unavailable)
+fun getGitCommitHash(): Provider<String> = providers.provider {
+    runCatching {
+        val process = ProcessBuilder("git", "rev-parse", "--short", "HEAD")
+            .directory(rootProject.projectDir)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().readText().trim()
+        if (process.waitFor() == 0 && output.isNotEmpty()) output else "local"
+    }.getOrDefault("local")
+}
