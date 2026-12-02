@@ -83,13 +83,13 @@ class ActiveWeatherServiceTest {
     fun selectedService_returnsDefaultWeatherApiServiceWhenNoPreferenceSet() =
         runTest {
             // Clear any existing preference by creating fresh PreferencesManager context
-            // The default is WEATHER_API as defined in PreferencesManager
+            // The default is OPEN_METEO as defined in PreferencesManager
             val activeWeatherService = ActiveWeatherServiceImpl(PreferencesManager(context))
 
-            // When no preference is set (or default), should return WEATHER_API
+            // When no preference is set (or default), should return OPEN_METEO
             val result = activeWeatherService.selectedService()
 
-            assertThat(result).isEqualTo(WeatherForecastService.WEATHER_API)
+            assertThat(result).isEqualTo(WeatherForecastService.OPEN_METEO)
         }
 
     @Test
@@ -97,7 +97,7 @@ class ActiveWeatherServiceTest {
         runTest {
             // Initially should be the default
             val initial = preferencesManager.preferredWeatherForecastService.first()
-            assertThat(initial).isEqualTo(WeatherForecastService.WEATHER_API)
+            assertThat(initial).isEqualTo(WeatherForecastService.OPEN_METEO)
 
             // Save a new preference
             preferencesManager.savePreferredWeatherService(WeatherForecastService.OPEN_WEATHER_MAP)
