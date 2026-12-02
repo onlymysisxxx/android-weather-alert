@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType.Companion.PrimaryEditable
@@ -50,6 +52,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -69,6 +72,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
@@ -83,6 +87,8 @@ import com.slack.eithernet.ApiResult
 import dev.hossain.weatheralert.R
 import dev.hossain.weatheralert.data.DEFAULT_RAIN_THRESHOLD
 import dev.hossain.weatheralert.data.DEFAULT_SNOW_THRESHOLD
+import dev.hossain.weatheralert.data.OnlineGeocodingService
+import dev.hossain.weatheralert.data.OnlineGeocodingServiceImpl
 import dev.hossain.weatheralert.data.PreferencesManager
 import dev.hossain.weatheralert.data.SnackbarData
 import dev.hossain.weatheralert.data.WeatherRepository
@@ -103,10 +109,14 @@ import dev.zacsweers.metro.Assisted
 import dev.zacsweers.metro.AssistedFactory
 import dev.zacsweers.metro.AssistedInject
 import io.tomorrow.api.TomorrowIoService
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.parcelize.Parcelize
 import org.openweathermap.api.OpenWeatherService
 import timber.log.Timber
+import java.util.Locale
 
 @Parcelize
 data object AddNewWeatherAlertScreen : Screen {
@@ -117,6 +127,7 @@ data object AddNewWeatherAlertScreen : Screen {
         val rainThreshold: Float,
         val isAllInputValid: Boolean,
         val isApiCallInProgress: Boolean,
+        val isSearchingCities: Boolean = false,
         val snackbarData: SnackbarData? = null,
         val eventSink: (Event) -> Unit,
     ) : CircuitUiState
@@ -144,6 +155,12 @@ data object AddNewWeatherAlertScreen : Screen {
             val city: City,
         ) : Event
 
+        data class OnCustomLocationChanged(
+            val name: String,
+            val latitudeText: String,
+            val longitudeText: String,
+        ) : Event
+
         data class OnReminderNotesUpdated(
             val notes: String,
         ) : Event
@@ -161,6 +178,7 @@ class AddWeatherAlertPresenter
         private val preferencesManager: PreferencesManager,
         private val database: AppDatabase,
         private val weatherRepository: WeatherRepository,
+        private val onlineGeocodingService: OnlineGeocodingService,
         private val analytics: Analytics,
     ) : Presenter<AddNewWeatherAlertScreen.State> {
         @Composable
@@ -172,9 +190,11 @@ class AddWeatherAlertPresenter
             var suggestions: List<City> by remember { mutableStateOf(emptyList()) }
             var isSaveButtonEnabled by remember { mutableStateOf(false) }
             var isApiCallInProgress by remember { mutableStateOf(false) }
+            var isSearchingCities by remember { mutableStateOf(false) }
             var selectedCity: City? by remember { mutableStateOf(null) }
             var selectedApiService by remember { mutableStateOf<WeatherForecastService?>(null) }
             var snackbarData: SnackbarData? by remember { mutableStateOf(null) }
+            var searchJob by remember { mutableStateOf<Job?>(null) }
             var reminderNotes = ""
 
             LaunchedEffect(Unit) {
@@ -195,6 +215,7 @@ class AddWeatherAlertPresenter
                 rainThreshold = updatedRainThreshold,
                 isAllInputValid = isSaveButtonEnabled,
                 isApiCallInProgress = isApiCallInProgress,
+                isSearchingCities = isSearchingCities,
                 snackbarData = snackbarData,
             ) { event ->
                 when (event) {
@@ -214,6 +235,9 @@ class AddWeatherAlertPresenter
                         scope.launch {
                             // ❌ Wrong, should show toast message instead that you must select from dropdown
                             val city = selectedCity ?: throw IllegalStateException("City not selected")
+
+                            // Ensure online-geocoded or custom-coordinate cities exist in Room before inserting Alert
+                            database.cityDao().insertCity(city)
 
                             // Preemptively add alert record to database to get the alert id
                             val addedAlertId =
@@ -358,26 +382,91 @@ class AddWeatherAlertPresenter
                     }
 
                     is AddNewWeatherAlertScreen.Event.SearchQueryChanged -> {
-                        scope.launch {
-                            database
-                                .cityDao()
-                                .searchCitiesByNameStartingWith(
-                                    searchQuery = event.query,
-                                    limit = 20,
-                                ).collect {
-                                    suggestions = it
+                        searchJob?.cancel()
+                        val query = event.query.trim()
+                        if (query.isEmpty()) {
+                            suggestions = emptyList()
+                            isSearchingCities = false
+                        } else {
+                            searchJob =
+                                scope.launch {
+                                    isSearchingCities = true
+                                    try {
+                                        val localMatches =
+                                            database
+                                                .cityDao()
+                                                .searchCitiesByNameStartingWith(
+                                                    searchQuery = query,
+                                                    limit = 10,
+                                                ).first()
+                                        suggestions = localMatches
+
+                                        // Debounce online geocoding so typing stays smooth
+                                        delay(350L)
+                                        val onlineMatches =
+                                            onlineGeocodingService.searchLocations(
+                                                query = query,
+                                                limit = 15,
+                                            )
+                                        suggestions =
+                                            (onlineMatches + localMatches).distinctBy { city ->
+                                                "${city.cityName}_${"%.2f".format(Locale.US, city.lat)}_${"%.2f".format(Locale.US, city.lng)}"
+                                            }
+                                    } finally {
+                                        isSearchingCities = false
+                                    }
                                 }
                         }
                     }
 
                     is AddNewWeatherAlertScreen.Event.OnCitySelected -> {
                         Timber.d("Selected city: ${event.city}")
+                        searchJob?.cancel()
+                        isSearchingCities = false
                         selectedCity = event.city
                         isSaveButtonEnabled = true
                         snackbarData = null
 
                         // Hide the on-screen keyboard
                         keyboardController?.hide()
+                    }
+
+                    is AddNewWeatherAlertScreen.Event.OnCustomLocationChanged -> {
+                        val trimmedName = event.name.trim()
+                        val lat = event.latitudeText.trim().toDoubleOrNull()
+                        val lng = event.longitudeText.trim().toDoubleOrNull()
+                        val isValid =
+                            trimmedName.isNotEmpty() &&
+                                lat != null &&
+                                lng != null &&
+                                lat in -90.0..90.0 &&
+                                lng in -180.0..180.0
+                        if (isValid && lat != null && lng != null) {
+                            val hash =
+                                "${trimmedName}_${"%.4f".format(Locale.US, lat)}_${"%.4f".format(Locale.US, lng)}"
+                                    .hashCode()
+                                    .toLong()
+                            val customId = OnlineGeocodingServiceImpl.CUSTOM_CITY_ID_OFFSET + (hash and 0x7FFFFFFFL)
+                            selectedCity =
+                                City(
+                                    city = trimmedName,
+                                    cityName = trimmedName,
+                                    lat = lat,
+                                    lng = lng,
+                                    country = "Custom",
+                                    iso2 = "",
+                                    iso3 = "",
+                                    provStateName = "${"%.4f".format(Locale.US, lat)}, ${"%.4f".format(Locale.US, lng)}",
+                                    capital = null,
+                                    population = null,
+                                    id = customId,
+                                )
+                            isSaveButtonEnabled = true
+                            snackbarData = null
+                        } else {
+                            selectedCity = null
+                            isSaveButtonEnabled = false
+                        }
                     }
 
                     is AddNewWeatherAlertScreen.Event.OnReminderNotesUpdated -> {
@@ -457,15 +546,93 @@ fun AddNewWeatherAlertScreen(
                 CurrentApiServiceStateUi(it, state.eventSink)
             }
 
-            EditableCityInputDropdownMenu(
-                onQueryChange = {
-                    state.eventSink(AddNewWeatherAlertScreen.Event.SearchQueryChanged(it))
-                },
-                suggestions = state.citySuggestions,
-                onSuggestionClick = {
-                    state.eventSink(AddNewWeatherAlertScreen.Event.OnCitySelected(it))
-                },
-            )
+            var useCustomCoordinates by remember { mutableStateOf(false) }
+            var customName by remember { mutableStateOf("") }
+            var customLat by remember { mutableStateOf("") }
+            var customLon by remember { mutableStateOf("") }
+
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (!useCustomCoordinates) {
+                    EditableCityInputDropdownMenu(
+                        onQueryChange = {
+                            state.eventSink(AddNewWeatherAlertScreen.Event.SearchQueryChanged(it))
+                        },
+                        suggestions = state.citySuggestions,
+                        isSearching = state.isSearchingCities,
+                        onSuggestionClick = {
+                            state.eventSink(AddNewWeatherAlertScreen.Event.OnCitySelected(it))
+                        },
+                    )
+                } else {
+                    CustomCoordinatesInputUi(
+                        locationName = customName,
+                        latitudeText = customLat,
+                        longitudeText = customLon,
+                        onLocationNameChange = {
+                            customName = it
+                            state.eventSink(
+                                AddNewWeatherAlertScreen.Event.OnCustomLocationChanged(
+                                    name = it,
+                                    latitudeText = customLat,
+                                    longitudeText = customLon,
+                                ),
+                            )
+                        },
+                        onLatitudeChange = {
+                            customLat = it
+                            state.eventSink(
+                                AddNewWeatherAlertScreen.Event.OnCustomLocationChanged(
+                                    name = customName,
+                                    latitudeText = it,
+                                    longitudeText = customLon,
+                                ),
+                            )
+                        },
+                        onLongitudeChange = {
+                            customLon = it
+                            state.eventSink(
+                                AddNewWeatherAlertScreen.Event.OnCustomLocationChanged(
+                                    name = customName,
+                                    latitudeText = customLat,
+                                    longitudeText = it,
+                                ),
+                            )
+                        },
+                    )
+                }
+
+                TextButton(
+                    onClick = {
+                        useCustomCoordinates = !useCustomCoordinates
+                        if (useCustomCoordinates) {
+                            state.eventSink(
+                                AddNewWeatherAlertScreen.Event.OnCustomLocationChanged(
+                                    name = customName,
+                                    latitudeText = customLat,
+                                    longitudeText = customLon,
+                                ),
+                            )
+                        } else {
+                            state.eventSink(
+                                AddNewWeatherAlertScreen.Event.OnCustomLocationChanged(
+                                    name = "",
+                                    latitudeText = "",
+                                    longitudeText = "",
+                                ),
+                            )
+                        }
+                    },
+                ) {
+                    Text(
+                        text =
+                            if (useCustomCoordinates) {
+                                "Switch back to city / district search"
+                            } else {
+                                "Can't find your district? Enter custom coordinates"
+                            },
+                    )
+                }
+            }
 
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
                 WeatherAlertCategory.entries.forEachIndexed { index, alertCategory ->
@@ -715,11 +882,56 @@ fun NotificationPermissionStatusUi() {
     }
 }
 
+@Composable
+private fun CustomCoordinatesInputUi(
+    locationName: String,
+    latitudeText: String,
+    longitudeText: String,
+    onLocationNameChange: (String) -> Unit,
+    onLatitudeChange: (String) -> Unit,
+    onLongitudeChange: (String) -> Unit,
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        OutlinedTextField(
+            value = locationName,
+            onValueChange = onLocationNameChange,
+            label = { Text("Location Name") },
+            placeholder = { Text("e.g. 海淀区 / Yuhang District") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            OutlinedTextField(
+                value = latitudeText,
+                onValueChange = onLatitudeChange,
+                label = { Text("Latitude") },
+                placeholder = { Text("e.g. 39.9906") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f),
+            )
+            OutlinedTextField(
+                value = longitudeText,
+                onValueChange = onLongitudeChange,
+                label = { Text("Longitude") },
+                placeholder = { Text("e.g. 116.2887") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                modifier = Modifier.weight(1f),
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun EditableCityInputDropdownMenu(
     onQueryChange: (String) -> Unit,
     suggestions: List<City>,
+    isSearching: Boolean = false,
     onSuggestionClick: (City) -> Unit,
 ) {
     val textFieldState: TextFieldState = rememberTextFieldState()
@@ -751,8 +963,8 @@ fun EditableCityInputDropdownMenu(
                 Modifier
                     .fillMaxWidth()
                     .menuAnchor(PrimaryEditable),
-            label = { Text("City") },
-            placeholder = { Text("Search and select city...") },
+            label = { Text("City / District / County") },
+            placeholder = { Text("Search city or district (支持中文区县)...") },
             singleLine = true,
             // Commented because of grey tint color in the box
             // colors = ExposedDropdownMenuDefaults.textFieldColors(),
@@ -763,19 +975,28 @@ fun EditableCityInputDropdownMenu(
                 )
             },
             trailingIcon = {
-                lastSelectedCity?.let {
-                    Icon(
-                        imageVector = Icons.Default.Check,
-                        contentDescription = "City selected",
-                        tint = MaterialTheme.colorScheme.secondary,
-                        modifier =
-                            Modifier.clickable {
-                                textFieldState.setTextAndPlaceCursorAtEnd("")
-                                onQueryChange("")
-                                setExpanded(false)
-                                lastSelectedCity = null
-                            },
-                    )
+                when {
+                    isSearching -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                        )
+                    }
+
+                    lastSelectedCity != null -> {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = "City selected",
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier =
+                                Modifier.clickable {
+                                    textFieldState.setTextAndPlaceCursorAtEnd("")
+                                    onQueryChange("")
+                                    setExpanded(false)
+                                    lastSelectedCity = null
+                                },
+                        )
+                    }
                 }
             },
         )
@@ -785,11 +1006,20 @@ fun EditableCityInputDropdownMenu(
             onDismissRequest = { setExpanded(false) },
         ) {
             filteredOptions.forEach { city ->
+                val subtitle =
+                    listOfNotNull(
+                        city.city.takeIf { it.isNotBlank() && it != city.cityName },
+                        city.provStateName?.takeIf { it.isNotBlank() },
+                        city.country.takeIf { it.isNotBlank() },
+                    ).joinToString(", ")
                 DropdownMenuItem(
                     text = {
                         Column {
                             Text(text = city.cityName, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Bold)
-                            Text(text = "${city.city}, ${city.provStateName}, ${city.country}", style = MaterialTheme.typography.bodySmall)
+                            Text(
+                                text = "$subtitle (${"%.2f".format(Locale.US, city.lat)}, ${"%.2f".format(Locale.US, city.lng)})",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
                         }
                     },
                     onClick = {
